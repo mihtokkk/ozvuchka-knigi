@@ -1,4 +1,5 @@
 gradio
 edge-tts
+numpy>=1.23
 pytesseract
 pillow

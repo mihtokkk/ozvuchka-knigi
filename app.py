@@ -2,7 +2,7 @@
 """
 Аудиотекст — озвучка текста голосом «Вера» (бесплатно, через edge-tts).
 Генерация параллельная + прогрессивная выдача: начало можно слушать, пока
-остальное догружается. Один голос — Вера (тёплый обработанный).
+остальное догружается. Один голос — Вера 5 (Живая интонация).
 """
 import os, re, asyncio, tempfile, subprocess, json
 import edge_tts
@@ -13,24 +13,28 @@ try:
 except Exception:
     pytesseract = None
 
-# --- Обработка голоса «Вера» ---
-# Тон: тепло, тело, de-ess, pitch +5Hz (как в рабочей версии).
-# Паузы после предложений чуть длиннее, после запятых — короткие.
-#
-VERA_AF = (
-    "highpass=f=70,"
-    "bass=g=2.5:f=170,"
-    "equalizer=f=450:t=q:w=1.2:g=1.5,"
-    "equalizer=f=6800:t=q:w=1.5:g=-3.5,"
-    "acompressor=threshold=0.08:ratio=2:attack=20:release=250:makeup=1.5,"
-    "silenceremove=stop_periods=-1:stop_duration=0.08:stop_threshold=-42dB:stop_silence=0.06,"
-    "loudnorm=I=-16:TP=-1.5:LRA=11"
-)
-VERA_MASTER_AF = "loudnorm=I=-16:TP=-1.5:LRA=11"
-VERA = {"voice": "ru-RU-SvetlanaNeural", "pitch": "+5Hz", "rate_bias": -2, "af": VERA_AF}
+# «Вера 5 — Живая интонация». Движок задаёт темп и базовый тон.
+# Выразительность подстраиваем по огибающей каждой фразы после синтеза.
+import threading
+import numpy as np
 
-# Короткий кроссфейд между фрагментами (только убирает микро-щелчки на стыках).
-CROSSFADE_MS = 20
+VERA = {"voice": "ru-RU-SvetlanaNeural", "pitch": "+0Hz", "rate_bias": -6}
+SAMPLE_RATE = 24000
+FRAME = SAMPLE_RATE // 100  # 10 мс
+# Ограничение относится только к работе с PCM, сетевые запросы остаются параллельными.
+_DSP_SLOT = threading.BoundedSemaphore(1)
+VERA_AF = (
+    "highpass=f=70,bass=g=2.1:f=170,"
+    "equalizer=f=450:t=q:w=1.2:g=0.4,"
+    "equalizer=f=2250:t=q:w=1.1:g=1.35,"
+    "equalizer=f=6800:t=q:w=1.5:g=-3.4,"
+    "acompressor=threshold=0.08:ratio=1.75:attack=20:release=230:makeup=1.4"
+)
+# Поправка на последующее кодирование MP3 (около −0,4 LU на эталоне).
+VERA_MASTER_AF = "loudnorm=I=-18:TP=-2.3:LRA=9,aresample=24000"
+_FFMPEG = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-filter_threads", "1"]
+_PCM = ["-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE)]
+_MP3 = ["-c:a", "libmp3lame", "-b:a", "160k", "-ar", str(SAMPLE_RATE), "-ac", "1"]
 
 # Параллельные запросы; размер крупного фрагмента; размер маленького первого (быстрый старт).
 CONCURRENCY = int(os.environ.get("TTS_CONCURRENCY", "8"))
@@ -107,25 +111,142 @@ def ocr_image(path):
 async def _edge_save(text, voice, rate, pitch, out):
     await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(out)
 
-def _vera_process(src, dst, af):
-    """Обработка «Веры» через ffmpeg (в отдельном потоке). Если упала — отдаём исходный звук."""
-    try:
-        subprocess.run(["ffmpeg", "-y", "-i", src, "-af", af,
-                        "-c:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", dst],
-                       check=True, capture_output=True)
-        return dst
-    except subprocess.CalledProcessError as e:
-        print("[Вера] обработка не прошла, выдаю без неё:",
-              (e.stderr or b"").decode("utf-8", "ignore")[-400:], flush=True)
-        # Привести к единому формату (96к/24кГц) без фильтра — чтобы финальная склейка
-        # прошла без перекодирования (-c copy).
+# Интерполяция с оконным sinc для плавной смены высоты без разрывов.
+_TAPS = np.arange(-15, 17)
+_phase = np.arange(1025)[:, None] / 1024 - _TAPS
+_SINC = (np.sinc(_phase) * np.sinc(_phase / 16)).astype(np.float32)
+_SINC /= _SINC.sum(axis=1, keepdims=True)
+
+def _smooth(values, width):
+    window = np.hanning(2 * width + 1)
+    return np.convolve(np.pad(values, width, mode="edge"), window / window.sum(), "valid")
+
+def _inflect(samples, levels):
+    """Мягко выделяем звучные слоги. Согласные и границы фразы остаются на месте."""
+    if len(levels) < 24:
+        return
+    envelope = _smooth(levels, 6)
+    prominence = np.clip((envelope - _smooth(envelope, 21)) / 5.5, -1, 1)
+    # Не поднимаем громкость на вдохах, в тишине и на тихих окончаниях.
+    voiced = np.clip((envelope - np.percentile(envelope, 85) + 19) / 12, 0, 1)
+    ramp = np.minimum(1, np.minimum(np.arange(len(levels)), np.arange(len(levels))[::-1]) / 5)
+    weight = voiced * ramp
+    if weight.sum() < 1:
+        return
+    accent = (prominence - np.average(prominence, weights=weight)) * weight
+    accent /= max(1.0, np.max(np.abs(accent)))
+    # До 45 центов вверх и 35 вниз. Отсутствие накопленного сдвига сохраняет темп.
+    cents = np.where(accent > 0, 45, 35) * accent
+    delta = np.exp2(cents / 1200) - 1
+    delta -= weight * (delta.sum() / weight.sum())
+    offsets = np.cumsum(delta) * FRAME
+    points = (np.arange(len(levels)) + 1) * FRAME - 1
+    gain = 10 ** ((1.05 * accent) / 20)
+    padded = np.pad(samples, 16, mode="edge")
+    for start in range(0, len(samples), 8192):
+        ix = np.arange(start, min(start + 8192, len(samples)))
+        pos = ix + np.interp(ix, points, offsets)
+        whole = pos.astype(np.intp)
+        phase = np.rint((pos - whole) * 1024).astype(np.intp)
+        taps = padded[whole[:, None] + 16 + _TAPS]
+        samples[ix] = np.einsum("ij,ij->i", taps, _SINC[phase]) * np.interp(ix, points, gain)
+
+def _deess(signal, reference):
+    """Ослабляем только резкие всплески свистящих, не приглушая всю речь."""
+    n = 4 * FRAME
+    window = np.sin(np.arange(n) * np.pi / n).astype(np.float32)
+    padded = np.pad(signal, (n, n))
+    signal.fill(0)
+    freq = np.fft.rfftfreq(n, 1 / SAMPLE_RATE)
+    band = np.interp(freq, [0, 3200, 5500, 9000, 12000], [0, 0, .9, 1, .75])
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n)[::FRAME]
+    for first in range(0, len(frames), 128):
+        chunk = frames[first:first + 128]
+        spectrum = np.fft.rfft(chunk * window)
+        high = np.sum(np.abs(spectrum[:, freq >= 4750]) ** 2, axis=1) / (n*n*.25)
+        reduction = np.clip((10*np.log10(high + 1e-14) - reference + 16) * .28, 0, 2.2)
+        spectrum *= 10 ** (-reduction[:, None] * band / 20)
+        restored = np.fft.irfft(spectrum) * window * .5
+        for offset in range(4):
+            start = (first + offset) * FRAME - n
+            row = restored[offset::4].reshape(-1)
+            lo, hi = max(0, start), min(len(signal), start + len(row))
+            if hi > lo:
+                signal[lo:hi] += row[lo-start:hi-start]
+
+def _vera_pcm(signal):
+    """Моно 24 кГц. Выразительность и паузы настраиваются по звуку, без привязки к тексту."""
+    frames = signal[:len(signal)//FRAME*FRAME].reshape(-1, FRAME)
+    if len(frames) < 10:
+        return signal
+    levels = 10*np.log10(np.einsum("ij,ij->i", frames, frames) / FRAME + 1e-14)
+    reference = np.percentile(levels, 85)
+    threshold = np.clip(reference - 26, -57, -41)
+    quiet = levels < threshold
+    # Единичные тихие всплески MP3 не должны разбивать паузу на две.
+    noise = (levels[1:-1] < threshold + 5) & quiet[:-2] & quiet[2:]
+    quiet[1:-1] |= noise
+    active = np.flatnonzero(~quiet)
+    if not len(active):
+        return signal
+    runs = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
+    first, last = int(active[0]), int(active[-1]) + 1
+    cuts = []
+    left = first
+    for a, b in np.vstack((runs, [last, last])):
+        if b != a and (a <= first or b >= last or b-a < 13):
+            continue
+        # На длинных фразах ограничиваем размер рабочих массивов.
+        for start in range(left, a, 600):
+            end = min(start + 600, a)
+            _inflect(signal[start*FRAME:end*FRAME], levels[start:end])
+        left = b
+        if a == b:
+            break
+        # Шкала эталона: короткие паузы 130–150 мс, длинные 200–270 мс.
+        keep = int(round(np.interp(b-a, [13, 22, 40, 65, 100], [13, 15, 19, 23, 27])))
+        if b-a > keep:
+            low = a + keep//2
+            cuts.append((low*FRAME, (low+b-a-keep)*FRAME))
+    _deess(signal, reference)
+    # Небольшой запас вокруг слов, чтобы не обрезать начальные и конечные согласные.
+    start = max(0, (first-5)*FRAME)
+    end = min(len(signal), (last+7)*FRAME)
+    fade = np.linspace(0, 1, FRAME, dtype=np.float32)
+    parts = []
+    for low, high in cuts:
+        signal[low-FRAME:low] *= fade[::-1]
+        signal[high:high+FRAME] *= fade
+        parts.append(signal[start:low])
+        start = high
+    parts.append(signal[start:end])
+    result = np.concatenate(parts)
+    if len(result) > FRAME:
+        result[:FRAME//2] *= fade[::2]
+        result[-FRAME//2:] *= fade[::2][::-1]
+    return result
+
+def _vera_process(src, dst):
+    """Один проход от исходной записи к MP3 для проигрывателя и скачивания."""
+    with _DSP_SLOT:
+        raw = subprocess.run(_FFMPEG + ["-i", src, "-af", VERA_AF] + _PCM + ["pipe:1"],
+                             check=True, capture_output=True).stdout
+        if not raw:
+            raise ValueError("Пустая запись синтезатора")
+        signal = np.frombuffer(raw, dtype="<f4").copy()
+        del raw
         try:
-            subprocess.run(["ffmpeg", "-y", "-i", src,
-                            "-c:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", dst],
-                           check=True, capture_output=True)
+            audio = _vera_pcm(signal)
+        except Exception as exc:
+            # При сбое DSP повторно декодируем оригинал, сохраняя тембр и уровень.
+            print("[Вера 5] резервная обработка:", type(exc).__name__, flush=True)
+            subprocess.run(_FFMPEG + ["-i", src, "-af", VERA_AF + "," + VERA_MASTER_AF]
+                           + _MP3 + [dst], check=True, capture_output=True)
             return dst
-        except Exception:
-            return src
+        del signal
+        subprocess.run(_FFMPEG + _PCM + ["-i", "pipe:0", "-af", VERA_MASTER_AF] + _MP3 + [dst],
+                       input=audio.astype("<f4", copy=False).tobytes(), check=True, capture_output=True)
+    return dst
 
 async def _make_segment(sem, idx, text, speed, tmpdir, tries=5):
     """Озвучивает один блок Верой (синтез + обработка) с повторами. → (idx, путь | None)."""
@@ -137,84 +258,24 @@ async def _make_segment(sem, idx, text, speed, tmpdir, tries=5):
                 await _edge_save(clean(text), VERA["voice"], rate, VERA["pitch"], raw)
             if os.path.exists(raw) and os.path.getsize(raw) > 0:
                 dst = os.path.join(tmpdir, "seg%04d_v.mp3" % idx)
-                return idx, await asyncio.to_thread(_vera_process, raw, dst, VERA["af"])
+                return idx, await asyncio.to_thread(_vera_process, raw, dst)
         except Exception:
             pass
         await asyncio.sleep(min(1.0 + attempt, 5))
     print("[фрагмент не удался]", idx, flush=True)
     return idx, None
 
-def _apply_short_fades(src, dst, fade_ms=CROSSFADE_MS):
-    """Очень короткие fade-in/out — убирают микро-щелчки на стыках."""
-    fade_s = max(0.012, min(0.035, fade_ms / 1000.0))
-    try:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-             "-of", "csv=p=0", src],
-            capture_output=True, text=True, check=True
-        )
-        dur = float(probe.stdout.strip())
-        if dur <= fade_s * 2.8:
-            subprocess.run(["ffmpeg", "-y", "-i", src, "-c", "copy", dst],
-                           check=True, capture_output=True)
-            return dst
-        st_out = max(0.0, dur - fade_s)
-        af = f"afade=t=in:st=0:d={fade_s},afade=t=out:st={st_out}:d={fade_s}"
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", src, "-af", af,
-             "-c:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", dst],
-            check=True, capture_output=True
-        )
-        return dst
-    except Exception:
-        try:
-            subprocess.run(["ffmpeg", "-y", "-i", src, "-c", "copy", dst],
-                           check=True, capture_output=True)
-            return dst
-        except Exception:
-            return src
-
-def concat(files, out, fast=False):
-    """Склейка фрагментов.
-    fast=True  — быстрая склейка (прогрессивное прослушивание).
-    fast=False — качественная склейка с короткими фейдами на стыках."""
+def concat(files, out):
+    """Фрагменты уже выровнены по громкости. Не пережимаем их при каждой склейке."""
     if len(files) == 1:
         return files[0]
-
-    if fast:
-        listfile = out + ".txt"
-        with open(listfile, "w", encoding="utf-8") as f:
-            for fp in files:
-                f.write("file '%s'\n" % os.path.abspath(fp))
-        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", listfile, "-c", "copy", out]
-        subprocess.run(cmd, check=True, capture_output=True)
-        return out
-
-    # Качественный путь: короткие фейды + склейка
-    faded = []
-    tmpdir = os.path.dirname(files[0])
-    for i, fp in enumerate(files):
-        faded_path = os.path.join(tmpdir, "fade_%04d.mp3" % i)
-        faded.append(_apply_short_fades(fp, faded_path))
-
     listfile = out + ".txt"
     with open(listfile, "w", encoding="utf-8") as f:
-        for fp in faded:
-            f.write("file '%s'\n" % os.path.abspath(fp))
-
-    cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", listfile,
-           "-c:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", out]
-    subprocess.run(cmd, check=True, capture_output=True)
+        for path in files:
+            f.write("file '%s'\n" % os.path.abspath(path).replace("'", "'\\''"))
+    subprocess.run(_FFMPEG + ["-f", "concat", "-safe", "0", "-i", listfile, "-c:a", "copy", out],
+                   check=True, capture_output=True)
     return out
-
-def _vera_master(src, dst):
-    """Финальная нормализация целой книги: единый уровень без скачков между блоками."""
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", src, "-af", VERA_MASTER_AF,
-         "-c:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", dst],
-        check=True, capture_output=True
-    )
-    return dst
 
 def loading(sub=""):
     """HTML-анимация загрузки: книга с перелистыванием + «Озвучка» (+ опц. подпись)."""
@@ -290,7 +351,7 @@ async def generate(text, uploaded_file, speed=0):
             part_files = [results[i] for i in range(ready) if results[i]]
             if part_files:
                 try:
-                    part = await asyncio.to_thread(concat, part_files, out + ".part.mp3", True)
+                    part = await asyncio.to_thread(concat, part_files, out + ".part.mp3")
                     yield part, loading("Можно слушать начало · %d из %d" % (done, n))
                 except Exception:
                     pass
@@ -304,18 +365,7 @@ async def generate(text, uploaded_file, speed=0):
     files = [p for p in results if p]
     if not files:
         raise gr.Error("Сервис голосов сейчас перегружен — попробуйте ещё раз через минуту.")
-    # Сначала собираем чистый мастер без повторной нормализации каждого фрагмента,
-    # затем нормализуем уже всю книгу целиком — так громкость не «дышит» на стыках.
-    joined = os.path.join(tmpdir, "audiobook_joined.mp3")
-    try:
-        joined = await asyncio.to_thread(concat, files, joined, False)  # quality + crossfade
-    except Exception:
-        joined = await asyncio.to_thread(concat, files, joined, True)   # fallback
-    try:
-        final = await asyncio.to_thread(_vera_master, joined, out)
-    except Exception as e:
-        print("[Вера] финальный мастеринг не прошёл, отдаю склеенный звук:", repr(e), flush=True)
-        final = joined
+    final = await asyncio.to_thread(concat, files, out)
     failed = n - len(files)
     note = '<div class="done-note">Готово <span class="chk">✓</span></div>'
     if failed:
